@@ -6,7 +6,7 @@
 /// `WsConn.open` inside `on_upgrade`.
 namespace wsserver
 
-pub fn version() -> str { "0.1.0" }
+pub fn version() -> str { "0.1.1" }
 
 /// Bounds for one server WebSocket connection.
 ///
@@ -50,6 +50,14 @@ pub enum Error {
 pub enum Message {
     Text(str)
     Binary(Vec<u8>)
+}
+
+/// One item returned by `WsConn.read_event`: a complete data message or a control frame
+/// event (Ping is answered with Pong before it is returned; Pong lets a heartbeat reset).
+pub enum ReadEvent {
+    Message(Message)
+    Ping(Vec<u8>)
+    Pong(Vec<u8>)
 }
 
 /// Builds the `101 Switching Protocols` response head for a client's `Sec-WebSocket-Key`:
@@ -104,7 +112,8 @@ pub fn accept_head(key: str, extra_headers: str) -> http.ResponseHead fails { Er
 /// Structurally linear server-side WebSocket connection over an `http.Socket`.
 ///
 /// `read_message` unmasks client frames, reassembles fragmented messages, answers Ping with
-/// Pong, and echoes Close before returning `Option.None`. Server frames are sent unmasked.
+/// Pong, and echoes Close before returning `Option.None`; `read_event` does the same but also
+/// reports Ping/Pong control frames to the caller. Server frames are sent unmasked.
 /// Consume with `close` or `close_quiet` on every path.
 pub linear struct WsConn {
     priv sock: Option<http.Socket>,
@@ -136,25 +145,34 @@ pub fn WsConn.from_fd(move fd: std.os.Fd, config: Config) -> WsConn needs { std.
 /// Opens a WebSocket connection on a connection detached by an `Outcome.Upgrade`, preserving
 /// any trailing bytes the reactor already read after the upgrade request.
 pub fn WsConn.open(move detached: http.DetachedConn, config: Config) -> WsConn needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let (fd, buffered): (std.os.Fd, std.bytes.Bytes) = http.DetachedConn.into_fd(move detached)
-    let sock: http.Socket = try {
-        http.Socket.from_fd(move fd)?
-    } catch {
-        std.sys.IoError { .. } => fail Error.Io,
-    }
-    WsConn {
-        sock: Option.Some(move sock),
-        rx: buffered,
-        frag: std.bytes.Bytes.new(),
-        frag_opcode: 0u8,
-        config,
-        close_sent: false,
+    let taken: Result<(std.os.Fd, std.bytes.Bytes), http.DetachedConn> = http.DetachedConn.into_fd(move detached)
+    match move taken {
+        .Ok((fd, buffered)) => {
+            let sock: http.Socket = try {
+                http.Socket.from_fd(move fd)?
+            } catch {
+                std.sys.IoError { .. } => fail Error.Io,
+            }
+            WsConn {
+                sock: Option.Some(move sock),
+                rx: buffered,
+                frag: std.bytes.Bytes.new(),
+                frag_opcode: 0u8,
+                config,
+                close_sent: false,
+            }
+        },
+        // A custom `http.Transport` owns its handle itself: there is no socket to take over.
+        .Err(other) => {
+            http.DetachedConn.close(move other)
+            fail Error.Io
+        },
     }
 }
 
 priv fn drop_sock(move s: Option<http.Socket>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     match move s {
-        .Some(x) => x.close_before(0u64),
+        .Some(x) => provide { tls.Disabled } { x.close_before(0u64) },
         .None => (),
     }
 }
@@ -169,7 +187,7 @@ priv fn wsr_write(mut c: WsConn, fin: bool, opcode: u8, payload: [u8]) -> () nee
     }
     let deadline: u64 = http.read_deadline(std.sys.Clock.now(), c.config.read_timeout_ms)
     let res: Result<(), Error> = try {
-        sock.write_all(out.view_of(), deadline)?
+        provide { tls.Disabled } { sock.write_all(out.view_of(), deadline)? }
         Result<(), Error>.Ok(())
     } catch {
         std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut {
@@ -195,7 +213,7 @@ priv fn wsr_write(mut c: WsConn, fin: bool, opcode: u8, payload: [u8]) -> () nee
         .Some(s) => s,
         .None => fail err,
     }
-    s2.close_before(0u64)
+    provide { tls.Disabled } { s2.close_before(0u64) }
     fail err
 }
 
@@ -207,7 +225,7 @@ priv fn wsr_read(mut c: WsConn, max_bytes: u64) -> () needs { std.sys.Net, std.s
     }
     let deadline: u64 = http.read_deadline(std.sys.Clock.now(), c.config.read_timeout_ms)
     let res: Result<u64, Error> = try {
-        let n: u64 = sock.read(mut c.rx, max_bytes, deadline)?
+        let n: u64 = provide { tls.Disabled } { sock.read(mut c.rx, max_bytes, deadline)? }
         Result<u64, Error>.Ok(n)
     } catch {
         std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut {
@@ -229,7 +247,7 @@ priv fn wsr_read(mut c: WsConn, max_bytes: u64) -> () needs { std.sys.Net, std.s
             fail Error.Timeout
         },
         .Err(e) => {
-            sock.close_before(0u64)
+            provide { tls.Disabled } { sock.close_before(0u64) }
             fail e
         },
     }
@@ -244,6 +262,24 @@ priv fn wsr_read(mut c: WsConn, max_bytes: u64) -> () needs { std.sys.Net, std.s
 /// reserved bits/opcodes, invalid framing, or invalid UTF-8 in a text message, and
 /// `Error.Closed` on transport EOF without a Close frame.
 pub fn WsConn.read_message(mut c: WsConn) -> Option<Message> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        match WsConn.read_event(mut c)? {
+            Option.None => return Option.None,
+            Option.Some(ev) => match ev {
+                .Message(m) => return Option.Some(m),
+                .Ping(_) => continue,
+                .Pong(_) => continue,
+            },
+        }
+    }
+}
+
+/// Returns the next data message or Ping/Pong control event. Ping is answered with Pong
+/// before the event is returned, so a caller that resets its heartbeat on Ping/Pong sees
+/// every liveness frame the peer sends (messages are identical to `read_message`).
+/// Returns `Option.None` after a clean Close handshake (echoed and socket closed); fails like
+/// `read_message` on timeout, protocol errors or EOF.
+pub fn WsConn.read_event(mut c: WsConn) -> Option<ReadEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     loop {
         let dec: http.WsDecoded = http.ws_decode_frame(c.rx.view_of(), c.config.max_frame_bytes)
         let frame: http.WsFrame = match move dec {
@@ -278,11 +314,15 @@ pub fn WsConn.read_message(mut c: WsConn) -> Option<Message> needs { std.sys.Net
             return Option.None
         }
         if opcode == http.WS_OPCODE_PING {
-            wsr_write(mut c, true, http.WS_OPCODE_PONG, frame.payload.view_of())?
-            continue
+            let payload: Vec<u8> = Vec.new()
+            payload.push_bytes(frame.payload.view_of())
+            wsr_write(mut c, true, http.WS_OPCODE_PONG, payload.view_of())?
+            return Option.Some(ReadEvent.Ping(move payload))
         }
         if opcode == http.WS_OPCODE_PONG {
-            continue
+            let payload: Vec<u8> = Vec.new()
+            payload.push_bytes(frame.payload.view_of())
+            return Option.Some(ReadEvent.Pong(move payload))
         }
         if opcode == http.WS_OPCODE_CONTINUATION {
             if c.frag_opcode == 0u8 {
@@ -296,7 +336,7 @@ pub fn WsConn.read_message(mut c: WsConn) -> Option<Message> needs { std.sys.Net
                 let op: u8 = c.frag_opcode
                 let full: std.bytes.Bytes = std.mem.replace(mut c.frag, std.bytes.Bytes.new())
                 c.frag_opcode = 0u8
-                return Option.Some(wsr_message(op, move full)?)
+                return Option.Some(ReadEvent.Message(wsr_message(op, move full)?))
             }
             continue
         }
@@ -310,7 +350,7 @@ pub fn WsConn.read_message(mut c: WsConn) -> Option<Message> needs { std.sys.Net
             if frame.fin {
                 let full: std.bytes.Bytes = std.bytes.Bytes.new()
                 full.push_bytes(frame.payload.view_of())
-                return Option.Some(wsr_message(opcode, move full)?)
+                return Option.Some(ReadEvent.Message(wsr_message(opcode, move full)?))
             }
             c.frag_opcode = opcode
             c.frag.clear()
@@ -358,7 +398,7 @@ pub fn WsConn.ping(mut c: WsConn, payload: [u8]) -> () needs { std.sys.Net, std.
 pub fn WsConn.close_quiet(move c: WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let WsConn { sock, rx: _, frag: _, frag_opcode: _, config: _, close_sent: _ } = move c
     match move sock {
-        .Some(s) => s.close_before(0u64),
+        .Some(s) => provide { tls.Disabled } { s.close_before(0u64) },
         .None => (),
     }
 }
@@ -366,7 +406,7 @@ pub fn WsConn.close_quiet(move c: WsConn) needs { std.sys.Net, std.sys.Poll, std
 priv fn wsr_close_socket(mut c: WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let sock_opt: Option<http.Socket> = std.Option.take(mut c.sock)
     match move sock_opt {
-        .Some(s) => s.close_before(0u64),
+        .Some(s) => provide { tls.Disabled } { s.close_before(0u64) },
         .None => (),
     }
 }

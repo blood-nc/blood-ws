@@ -3,7 +3,7 @@
 namespace wsserver_client_example
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
-    provide { http.DnsLookup } {
+    provide { http.DnsLookup, tls.Disabled } {
         let args: Vec<str> = std.os.args()
         let url: str = if args.len() > 0u64 { args[0].clone() } else { "ws://127.0.0.1:9099/ws" }
         let dial: http.WsDialConfig = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5000u64, client: http.WsClientConfig {} }

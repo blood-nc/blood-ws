@@ -64,10 +64,13 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.St
 
 priv layer EchoExchange: http.Exchange needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Post, "/ws", 0u32)?
+        b.add(http.Method.Get, "/ws", 1u32)?
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) {
+            return http.Outcome.Reply(answer)
+        }
         let key: str = req.header("Sec-WebSocket-Key") ?? ""
         let head: http.ResponseHead = try {
             wsserver.accept_head(key, "")?
