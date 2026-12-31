@@ -29,4 +29,8 @@ jobs:
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - run: blood check
       - run: blood lint
-      - run: blood test
+      - name: blood test, nothing skipped
+        run: |
+          set -o pipefail
+          blood test 2>&1 | tee test.log
+          grep -q 'skipped=0 ' test.log
