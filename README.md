@@ -17,8 +17,11 @@ Tested with `blood 0.0.29` on Linux x86-64 and macOS arm64. Blood's TLS is pre-a
 ## Install
 
 ```sh
-blood pkg add github:blood-nc/blood-ws@v0.1.1 --path=pkg/wsserver
+blood pkg add github:blood-nc/blood-ws@v0.1.2 --path=pkg/wsserver
 ```
+
+`blood pkg add` prints the access the package needs (that of `http`) and
+edits nothing; add the printed lines to your manifest and run `blood pkg lock`.
 
 A community package; not affiliated with the Blood project.
 

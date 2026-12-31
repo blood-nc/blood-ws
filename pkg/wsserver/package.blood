@@ -1,7 +1,7 @@
 Package {
     name: "wsserver"
-    version: "0.1.1"
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    version: "0.1.2"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

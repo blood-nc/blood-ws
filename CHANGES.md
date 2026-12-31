@@ -1,5 +1,9 @@
 # Changes
 
+## 0.1.2
+
+- Asks for no access to the environment and the console.
+
 ## 0.1.1
 
 - Blood 0.0.29.
