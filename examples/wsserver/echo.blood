@@ -1,0 +1,120 @@
+/// WebSocket echo server on `127.0.0.1:9099` (the first argument overrides the port).
+/// Prints `listening ws://127.0.0.1:9099/ws` and runs until killed. Every text message is
+/// answered with `echo:<text>`; binary messages are echoed unchanged.
+namespace wsserver_example
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    let port: u16 = if args.len() > 0u64 {
+        try {
+            std.num.parse_u64(args[0])?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                std.sys.Stdio.eprintln("usage: wsserver_example.main [PORT]")
+                return 2u8
+            },
+        }.to_u16()
+    } else {
+        9099u16
+    }
+    let srv: http.BoundServer = try {
+        http.BoundServer.bind(http.ServerConfig { port, drain_ms: 200u64 })?.0
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bind failed")
+            return 1u8
+        },
+    }
+    let handle: http.ServerHandle = http.BoundServer.handle(srv)
+    defer handle.release()
+    let bound: u16 = srv.port()
+    let announced: bool = try {
+        std.sys.Stdio.write_out("listening ws://127.0.0.1:${bound}/ws\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !announced {
+        http.BoundServer.close(move srv)
+        return 1u8
+    }
+    let status: u8 = provide { EchoExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        let code: u8 = try {
+            srv.run()?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("server failed")
+                1u8
+            },
+            http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                std.sys.Stdio.eprintln("route conflict")
+                1u8
+            },
+        }
+        code
+    }
+    status
+}
+
+priv layer EchoExchange: http.Exchange needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/ws", 0u32)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let key: str = req.header("Sec-WebSocket-Key") ?? ""
+        let head: http.ResponseHead = try {
+            wsserver.accept_head(key, "")?
+        } catch {
+            wsserver.Error.Protocol { .. } => return http.Outcome.Reply(http.Response.text(400u16, "bad key")),
+            wsserver.Error.Closed | wsserver.Error.TooLarge | wsserver.Error.Timeout | wsserver.Error.Io | wsserver.Error.Tls => return http.Outcome.Reply(http.Response.text(400u16, "bad key")),
+        }
+        http.Outcome.Upgrade { head, flight: http.FlightId.new(1u64) }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let conn: wsserver.WsConn = try {
+            wsserver.WsConn.open(move detached, wsserver.Config {
+                max_message_bytes: wsserver.DEFAULT_MAX_MESSAGE_BYTES,
+                max_frame_bytes: wsserver.DEFAULT_MAX_FRAME_BYTES,
+                read_timeout_ms: 60000u64,
+                ping_interval_ms: 0u64,
+            })?
+        } catch {
+            wsserver.Error.Closed
+                | wsserver.Error.Protocol { .. }
+                | wsserver.Error.TooLarge
+                | wsserver.Error.Timeout
+                | wsserver.Error.Io
+                | wsserver.Error.Tls => return Option.None,
+        }
+        echo_connection(move conn)
+        Option.None
+    }
+}
+
+priv fn echo_connection(move conn: wsserver.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let open: bool = true
+    while open {
+        try {
+            match conn.read_message()? {
+                .None => open = false,
+                .Some(wsserver.Message.Text(t)) => conn.send_text("echo:$t")?,
+                .Some(wsserver.Message.Binary(b)) => conn.send_binary(b.view_of())?,
+            }
+        } catch {
+            wsserver.Error.Timeout => continue,
+            wsserver.Error.Closed | wsserver.Error.Protocol { .. } | wsserver.Error.TooLarge | wsserver.Error.Io | wsserver.Error.Tls => {
+                open = false
+                conn.close(1002u16, "protocol error")
+            },
+        }
+    }
+    conn.close_quiet()
+}

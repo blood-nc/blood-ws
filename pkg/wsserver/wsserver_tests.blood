@@ -1,0 +1,393 @@
+/// Tests for the server WebSocket layer: handshake head, frame-level behaviour over a Unix
+/// socket pair (fragmentation, ping/pong, close, limits, timeouts, protocol errors), and a live
+/// echo server driven through `http.BoundServer` with `http.WsConn.connect`.
+namespace wsserver
+
+priv const TEST_MASK: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+
+priv fn test_send_raw(fd: std.os.Fd, fin: bool, opcode: u8, payload: [u8]) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let frame: std.bytes.Bytes = http.ws_encode_frame(fin, opcode, payload, Option.Some(TEST_MASK))
+    std.sys.Net.send(fd, frame.view_of())?
+}
+
+priv fn test_recv_frame(fd: std.os.Fd, dl: u64) -> (bool, u8, Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < dl {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut rx, 4096u64)?
+        if n == 0u64 { return (false, 0u8, Vec.new()) }
+        match http.ws_decode_frame(rx.view_of(), 65536u64) {
+            http.WsDecoded.Frame { frame, consumed: _ } => {
+                assert !frame.masked
+                return (frame.fin, frame.opcode, move frame.payload)
+            },
+            _ => continue,
+        }
+    }
+    (false, 0u8, Vec.new())
+}
+
+priv fn test_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Unix } fails { std.sys.IoError } {
+    std.sys.Unix.pair()?
+}
+
+test "accept_head builds the 101 response for the RFC 6455 sample key" {
+    assert http.websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let head: http.ResponseHead = accept_head("dGhlIHNhbXBsZSBub25jZQ==", "X-Extra: 1\r\nX-Two: b")?
+    assert head.status == 101u16
+    assert head.header("Upgrade") == Option.Some("websocket")
+    assert head.header("Connection") == Option.Some("Upgrade")
+    assert head.header("Sec-WebSocket-Accept") == Option.Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert head.header("X-Extra") == Option.Some("1")
+    assert head.header("X-Two") == Option.Some("b")
+    let bad: Option<Error> = try {
+        let _ = accept_head("not-a-key", "")?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    assert bad is Option.Some(Error.Protocol { .. })
+    let bad_extra: Option<Error> = try {
+        let _ = accept_head("dGhlIHNhbXBsZSBub25jZQ==", "NoColon")?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    assert bad_extra is Option.Some(Error.Protocol { .. })
+}
+
+test "reads text and binary, answers ping with pong, and echoes close" {
+    provide { std.sys.Host } {
+        let (srv_fd, cli_fd) = test_pair()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let c: WsConn = WsConn.from_fd(move srv_fd, Config {})?
+        defer c.close_quiet()
+        let f1: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, b"hi", Option.Some(TEST_MASK))
+        std.sys.Net.send(cli_fd, f1.view_of())?
+        match c.read_message()? {
+            .Some(Message.Text(t)) => assert t == "hi",
+            _ => assert false,
+        }
+        let f2: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, b"\x00\x01\xff", Option.Some(TEST_MASK))
+        std.sys.Net.send(cli_fd, f2.view_of())?
+        match c.read_message()? {
+            .Some(Message.Binary(b)) => assert b.view_of() == b"\x00\x01\xff",
+            _ => assert false,
+        }
+        let f3: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_PING, b"abc", Option.Some(TEST_MASK))
+        std.sys.Net.send(cli_fd, f3.view_of())?
+        // Ping is answered while read_message waits for the next data message.
+        let f4: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, b"after-ping", Option.Some(TEST_MASK))
+        std.sys.Net.send(cli_fd, f4.view_of())?
+        match c.read_message()? {
+            .Some(Message.Text(t)) => assert t == "after-ping",
+            _ => assert false,
+        }
+        c.send_text("reply")?
+        c.send_binary(b"\x02")?
+        c.close(1000u16, "bye")
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let frames: Vec<http.WsFrame> = Vec.new()
+        while frames.len() < 4u64 {
+            let n: u64 = std.sys.Net.recv_upto(cli_fd, mut rx, 4096u64)?
+            if n == 0u64 { break }
+            loop {
+                match http.ws_decode_frame(rx.view_of(), 65536u64) {
+                    http.WsDecoded.Frame { frame, consumed } => {
+                        rx.consume(consumed)
+                        frames.push(move frame)
+                    },
+                    _ => break,
+                }
+            }
+        }
+        assert frames.len() == 4u64
+        assert frames[0].opcode == http.WS_OPCODE_PONG && frames[0].payload.view_of() == b"abc"
+        assert frames[1].opcode == http.WS_OPCODE_TEXT
+        assert (std.bytes.to_str(frames[1].payload.view_of()) ?? "") == "reply"
+        assert frames[2].opcode == http.WS_OPCODE_BINARY
+        assert frames[3].opcode == http.WS_OPCODE_CLOSE
+        let p: [u8] = frames[3].payload.view_of()
+        assert p.len() == 5u64 && p[0] == 0x03u8 && p[1] == 0xe8u8
+        assert (std.bytes.to_str(p[2..5]) ?? "") == "bye"
+    }
+}
+
+test "reassembles fragmented messages and handles empty fragments" {
+    provide { std.sys.Host } {
+        let (srv_fd, cli_fd) = test_pair()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let c: WsConn = WsConn.from_fd(move srv_fd, Config {})?
+        defer c.close_quiet()
+        test_send_raw(cli_fd, false, http.WS_OPCODE_TEXT, b"hel")?
+        test_send_raw(cli_fd, false, http.WS_OPCODE_CONTINUATION, b"")?
+        test_send_raw(cli_fd, true, http.WS_OPCODE_CONTINUATION, b"lo")?
+        match c.read_message()? {
+            .Some(Message.Text(t)) => assert t == "hello",
+            _ => assert false,
+        }
+        test_send_raw(cli_fd, false, http.WS_OPCODE_BINARY, b"\x01\x02")?
+        // A control frame interleaved between fragments is allowed.
+        test_send_raw(cli_fd, true, http.WS_OPCODE_PING, b"p")?
+        test_send_raw(cli_fd, true, http.WS_OPCODE_CONTINUATION, b"\x03")?
+        match c.read_message()? {
+            .Some(Message.Binary(b)) => assert b.view_of() == b"\x01\x02\x03",
+            _ => assert false,
+        }
+        // Unexpected continuation is a protocol error.
+        test_send_raw(cli_fd, true, http.WS_OPCODE_CONTINUATION, b"x")?
+        let err: Option<Error> = try {
+            let _ = c.read_message()?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert err is Option.Some(Error.Protocol { .. })
+    }
+}
+
+test "close frame from the peer returns None and is echoed" {
+    provide { std.sys.Host } {
+        let (srv_fd, cli_fd) = test_pair()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let c: WsConn = WsConn.from_fd(move srv_fd, Config {})?
+        defer c.close_quiet()
+        let close_payload: [u8; 2] = [0x03u8, 0xe8u8]
+        let dl: u64 = http.read_deadline(std.sys.Clock.now(), 2000u64)
+        let raw: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, close_payload, Option.Some(TEST_MASK))
+        std.sys.Net.send(cli_fd, raw.view_of())?
+        assert c.read_message()? is Option.None
+        let (fin, opcode, payload) = test_recv_frame(cli_fd, dl)?
+        assert fin && opcode == http.WS_OPCODE_CLOSE
+        assert payload.view_of() == close_payload
+        // Sending on a closed connection fails Closed.
+        let sent: Option<Error> = try {
+            c.send_text("late")?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert sent is Option.Some(Error.Closed)
+    }
+}
+
+test "rejects unmasked client frames, reserved bits, invalid UTF-8 and oversize messages" {
+    provide { std.sys.Host } {
+        // Unmasked client frame.
+        let (srv_fd, cli_fd) = test_pair()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let c: WsConn = WsConn.from_fd(move srv_fd, Config {})?
+        defer c.close_quiet()
+        let unmasked: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, b"x", Option.None)
+        std.sys.Net.send(cli_fd, unmasked.view_of())?
+        let err: Option<Error> = try {
+            let _ = c.read_message()?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert err is Option.Some(Error.Protocol { .. })
+
+        // Reserved bit set (RSV1).
+        let (srv_fd2, cli_fd2) = test_pair()?
+        defer std.sys.Net.close_quiet(move cli_fd2)
+        let c2: WsConn = WsConn.from_fd(move srv_fd2, Config {})?
+        defer c2.close_quiet()
+        std.sys.Net.send(cli_fd2, b"\xc1\x81\x37\xfa\x21\x3d\x00")?
+        let err2: Option<Error> = try {
+            let _ = c2.read_message()?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert err2 is Option.Some(Error.Protocol { .. })
+
+        // Invalid UTF-8 in a text message.
+        let (srv_fd3, cli_fd3) = test_pair()?
+        defer std.sys.Net.close_quiet(move cli_fd3)
+        let c3: WsConn = WsConn.from_fd(move srv_fd3, Config {})?
+        defer c3.close_quiet()
+        test_send_raw(cli_fd3, true, http.WS_OPCODE_TEXT, b"\xff\xfe")?
+        let err3: Option<Error> = try {
+            let _ = c3.read_message()?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert err3 is Option.Some(Error.Protocol { .. })
+
+        // Single frame larger than max_frame_bytes.
+        let (srv_fd4, cli_fd4) = test_pair()?
+        defer std.sys.Net.close_quiet(move cli_fd4)
+        let c4: WsConn = WsConn.from_fd(move srv_fd4, Config { max_frame_bytes: 16u64, max_message_bytes: 64u64, read_timeout_ms: 2000u64, ping_interval_ms: 0u64 })?
+        defer c4.close_quiet()
+        let big: [u8; 20] = [65u8; 20]
+        test_send_raw(cli_fd4, true, http.WS_OPCODE_BINARY, big)?
+        let err4: Option<Error> = try {
+            let _ = c4.read_message()?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert err4 is Option.Some(Error.TooLarge)
+
+        // Fragmented message whose total exceeds max_message_bytes.
+        let (srv_fd5, cli_fd5) = test_pair()?
+        defer std.sys.Net.close_quiet(move cli_fd5)
+        let c5: WsConn = WsConn.from_fd(move srv_fd5, Config { max_frame_bytes: 64u64, max_message_bytes: 32u64, read_timeout_ms: 2000u64, ping_interval_ms: 0u64 })?
+        defer c5.close_quiet()
+        test_send_raw(cli_fd5, false, http.WS_OPCODE_BINARY, big)?
+        test_send_raw(cli_fd5, true, http.WS_OPCODE_CONTINUATION, big)?
+        let err5: Option<Error> = try {
+            let _ = c5.read_message()?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert err5 is Option.Some(Error.TooLarge)
+    }
+}
+
+test "a read timeout fails Timeout and leaves the connection usable" {
+    provide { std.sys.Host } {
+        let (srv_fd, cli_fd) = test_pair()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let c: WsConn = WsConn.from_fd(move srv_fd, Config { max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES, max_frame_bytes: DEFAULT_MAX_FRAME_BYTES, read_timeout_ms: 50u64, ping_interval_ms: 0u64 })?
+        defer c.close_quiet()
+        let err: Option<Error> = try {
+            let _ = c.read_message()?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert err is Option.Some(Error.Timeout)
+        test_send_raw(cli_fd, true, http.WS_OPCODE_TEXT, b"still-here")?
+        match c.read_message()? {
+            .Some(Message.Text(t)) => assert t == "still-here",
+            _ => assert false,
+        }
+    }
+}
+
+// ── Live server through http ────────────────────────────────────────────────────────────────
+
+priv layer WsEchoExchange: http.Exchange needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/ws", 0u32)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let key: str = req.header("Sec-WebSocket-Key") ?? ""
+        let head: http.ResponseHead = try {
+            accept_head(key, "")?
+        } catch {
+            Error.Protocol { .. } => return http.Outcome.Reply(http.Response.text(400u16, "bad key")),
+            Error.Closed | Error.TooLarge | Error.Timeout | Error.Io | Error.Tls => return http.Outcome.Reply(http.Response.text(400u16, "bad key")),
+        }
+        http.Outcome.Upgrade { head, flight: http.FlightId.new(1u64) }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let conn: WsConn = try {
+            WsConn.open(move detached, Config { max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES, max_frame_bytes: DEFAULT_MAX_FRAME_BYTES, read_timeout_ms: 5000u64, ping_interval_ms: 0u64 })?
+        } catch {
+            Error.Closed | Error.Protocol { .. } | Error.TooLarge | Error.Timeout | Error.Io | Error.Tls => return Option.None,
+        }
+        ws_echo_loop(move conn)
+        Option.None
+    }
+}
+
+priv fn ws_echo_loop(move conn: WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let open: bool = true
+    while open {
+        try {
+            match conn.read_message()? {
+                .None => open = false,
+                .Some(Message.Text(t)) => conn.send_text("echo:$t")?,
+                .Some(Message.Binary(b)) => conn.send_binary(b.view_of())?,
+            }
+        } catch {
+            Error.Timeout => continue,
+            Error.Closed | Error.Protocol { .. } | Error.TooLarge | Error.Io | Error.Tls => {
+                open = false
+                conn.close(1002u16, "protocol error")
+            },
+        }
+    }
+    conn.close_quiet()
+}
+
+test "echo server through http BoundServer answers text and binary over WsConn.connect" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup } {
+        let srv: http.BoundServer = try { http.BoundServer.bind(http.ServerConfig { port: 0u16, drain_ms: 200u64 })?.0 } catch {
+            std.sys.IoError { .. } => fail Error.Io,
+        }
+        let handle: http.ServerHandle = http.BoundServer.handle(srv)
+        let port: u16 = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let result: str = scope {
+            let t_cli = fork {
+                let out: str = ""
+                let done: bool = false
+                try {
+                    let url: str = "ws://127.0.0.1:${port}/ws"
+                    let cc: http.WsConn = http.WsConn.connect(url, [], Option.None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 3000u64, client: http.WsClientConfig {} })?
+                    let dl: u64 = http.read_deadline(std.sys.Clock.now(), 3000u64)
+                    try {
+                        cc.send_text("hi", dl)?
+                        let first: Option<http.WsEvent> = cc.next_event(dl)?
+                        let text_ok: bool = match first {
+                            .Some(http.WsEvent.Message(http.WsMessage.Text(t))) => t == "echo:hi",
+                            _ => false,
+                        }
+                        if text_ok {
+                            cc.send_binary(b"\x00\xff", dl)?
+                            let second: Option<http.WsEvent> = cc.next_event(dl)?
+                            let bin_ok: bool = match second {
+                                .Some(http.WsEvent.Message(http.WsMessage.Binary(b))) => b.view_of() == b"\x00\xff",
+                                _ => false,
+                            }
+                            if bin_ok { done = true } else { out = "bad binary reply" }
+                        } else {
+                            out = "bad text reply"
+                        }
+                        cc.close(http.WsClose.normal(), 1000u64)
+                    } catch {
+                        http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => {
+                            out = "ws error"
+                            cc.close(http.WsClose.normal(), 500u64)
+                        },
+                    }
+                } catch {
+                    http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => out = "connect error",
+                }
+                h_cli.shutdown()
+                if done { "" } else if out.len() == 0u64 { "failed" } else { out }
+            }
+            let srv_ok: bool = provide { WsEchoExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let r: Result<(), std.sys.IoError> = try {
+                    srv.run()?
+                    Result<(), std.sys.IoError>.Ok(())
+                } catch {
+                    std.sys.IoError { .. } => Result<(), std.sys.IoError>.Ok(()),
+                    http.RouteConflict.Duplicate { .. }
+                        | http.RouteConflict.AmbiguousParam { .. }
+                        | http.RouteConflict.AmbiguousAffix { .. }
+                        | http.RouteConflict.DuplicateRouteId { .. }
+                        | http.RouteConflict.InvalidPattern { .. }
+                        | http.RouteConflict.BacktrackLimitExceeded { .. } => Result<(), std.sys.IoError>.Ok(()),
+                }
+                r is .Ok(_)
+            }
+            let cli: str = match std.tasks.Task.join<str, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => "task error",
+            }
+            assert srv_ok
+            cli
+        }
+        handle.release()
+        assert result == ""
+    }
+}

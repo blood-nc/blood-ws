@@ -1,0 +1,42 @@
+/// Connects to a WebSocket echo server (`ws://127.0.0.1:9099/ws` by default, or the URL in
+/// the first argument), sends `hello`, prints the text reply, then closes cleanly.
+namespace wsserver_client_example
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    provide { http.DnsLookup } {
+        let args: Vec<str> = std.os.args()
+        let url: str = if args.len() > 0u64 { args[0].clone() } else { "ws://127.0.0.1:9099/ws" }
+        let dial: http.WsDialConfig = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5000u64, client: http.WsClientConfig {} }
+        let conn: http.WsConn = try {
+            http.WsConn.connect(url, [], Option.None, dial)?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("connect failed")
+                return 1u8
+            },
+        }
+        let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5000u64)
+        let status: u8 = try {
+            conn.send_text("hello", dl)?
+            match conn.next_event(dl)? {
+                .Some(http.WsEvent.Message(http.WsMessage.Text(t))) => {
+                    std.sys.Stdio.write_out("$t\n")?
+                    conn.close(http.WsClose.normal(), 1000u64)
+                    0u8
+                },
+                _ => {
+                    conn.close(http.WsClose.normal(), 1000u64)
+                    std.sys.Stdio.eprintln("unexpected reply")
+                    1u8
+                },
+            }
+        } catch {
+            err => {
+                conn.abort()
+                std.sys.Stdio.eprintln("send or receive failed")
+                1u8
+            },
+        }
+        status
+    }
+}

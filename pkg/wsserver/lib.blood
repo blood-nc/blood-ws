@@ -1,0 +1,398 @@
+/// Server-side RFC 6455 WebSocket connection layer on top of `pkg/http`.
+///
+/// This package provides the handshake response head (`accept_head`) and a live server
+/// connection (`WsConn`) over an `http.Socket`. It does not implement `http.Exchange`;
+/// an application returns `Outcome.Upgrade` from its exchange and opens a `WsConn` with
+/// `WsConn.open` inside `on_upgrade`.
+namespace wsserver
+
+pub fn version() -> str { "0.1.0" }
+
+/// Bounds for one server WebSocket connection.
+///
+/// - `max_message_bytes`: largest reassembled text/binary message accepted (default 4 MiB).
+/// - `max_frame_bytes`: largest single incoming frame payload accepted (default 4 MiB).
+/// - `read_timeout_ms`: budget for one waiting read or write (default 60000; 0 disables waiting
+///   by timing out at once). A read timeout fails `Error.Timeout` and leaves the connection
+///   open, so a caller loop may continue.
+/// - `ping_interval_ms`: reserved; 0 means the connection layer never sends keepalive pings
+///   on its own. A connection handler may call `WsConn.ping` from its own loop.
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 4194304u64
+pub const DEFAULT_MAX_FRAME_BYTES: u64 = 4194304u64
+pub const DEFAULT_READ_TIMEOUT_MS: u64 = 60000u64
+pub const DEFAULT_PING_INTERVAL_MS: u64 = 0u64
+
+@derive(Copy)
+pub struct Config {
+    pub max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES,
+    pub max_frame_bytes: u64 = DEFAULT_MAX_FRAME_BYTES,
+    pub read_timeout_ms: u64 = DEFAULT_READ_TIMEOUT_MS,
+    pub ping_interval_ms: u64 = DEFAULT_PING_INTERVAL_MS,
+}
+
+/// Errors produced by `accept_head` and `WsConn` operations.
+pub enum Error {
+    /// The connection is already closed, or the peer closed the transport without a Close frame.
+    Closed
+    /// The peer sent an invalid frame, or `accept_head` got an invalid key or header.
+    Protocol { message: str }
+    /// A frame or reassembled message exceeded its configured limit.
+    TooLarge
+    /// The read/write budget elapsed; the connection is still open.
+    Timeout
+    /// A socket or transport failure (the socket is closed when this is returned).
+    Io
+    /// A TLS failure (the socket is closed when this is returned).
+    Tls
+}
+
+/// One complete WebSocket data message.
+pub enum Message {
+    Text(str)
+    Binary(Vec<u8>)
+}
+
+/// Builds the `101 Switching Protocols` response head for a client's `Sec-WebSocket-Key`:
+/// `Connection: Upgrade`, `Upgrade: websocket`, `Sec-WebSocket-Accept: accept(key)`, plus any
+/// extra header lines in `extra_headers` (CRLF-separated `Name: Value` lines, no body headers).
+/// Fails `Error.Protocol` when `key` is not a valid RFC 6455 key or an extra header is invalid.
+pub fn accept_head(key: str, extra_headers: str) -> http.ResponseHead fails { Error } {
+    let accept: str = http.websocket_accept_key(key)
+    if accept.len() == 0u64 {
+        fail Error.Protocol { message: "invalid Sec-WebSocket-Key" }
+    }
+    let h0: http.ResponseHead = http.ResponseHead.new(101u16)
+    let h1: http.ResponseHead = try {
+        h0.with_header("Connection", "Upgrade")?
+    } catch {
+        err => fail Error.Protocol { message: "invalid upgrade header" },
+    }
+    let h2: http.ResponseHead = try {
+        h1.with_header("Upgrade", "websocket")?
+    } catch {
+        err => fail Error.Protocol { message: "invalid upgrade header" },
+    }
+    let h3: http.ResponseHead = try {
+        h2.with_header("Sec-WebSocket-Accept", accept)?
+    } catch {
+        err => fail Error.Protocol { message: "invalid accept header" },
+    }
+    let h: http.ResponseHead = h3
+    let lines: Vec<str> = extra_headers.split("\r\n")
+    for i in 0u64..lines.len() {
+        let line: str = lines[i].trim()
+        if line.len() == 0u64 { continue }
+        let colon: u64 = try {
+            std.text.find(line, ":")?
+        } catch {
+            std.NotFound { .. } => fail Error.Protocol { message: "invalid extra header" },
+        }
+        if colon == 0u64 || colon + 1u64 >= line.len() {
+            fail Error.Protocol { message: "invalid extra header" }
+        }
+        let name: str = line[0u64..colon].trim()
+        let value: str = line[colon + 1u64..line.len()].trim()
+        h = try {
+            h.with_header(name, value)?
+        } catch {
+            err => fail Error.Protocol { message: "invalid extra header" },
+        }
+    }
+    h
+}
+
+/// Structurally linear server-side WebSocket connection over an `http.Socket`.
+///
+/// `read_message` unmasks client frames, reassembles fragmented messages, answers Ping with
+/// Pong, and echoes Close before returning `Option.None`. Server frames are sent unmasked.
+/// Consume with `close` or `close_quiet` on every path.
+pub linear struct WsConn {
+    priv sock: Option<http.Socket>,
+    priv rx: std.bytes.Bytes,
+    priv frag: std.bytes.Bytes,
+    priv frag_opcode: u8,
+    priv config: Config,
+    priv close_sent: bool,
+}
+
+/// Wraps an already-connected descriptor in a server WebSocket connection (for tests and
+/// custom handshakes). Takes ownership of `fd` on all paths.
+pub fn WsConn.from_fd(move fd: std.os.Fd, config: Config) -> WsConn needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let sock: http.Socket = try {
+        http.Socket.from_fd(move fd)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io,
+    }
+    WsConn {
+        sock: Option.Some(move sock),
+        rx: std.bytes.Bytes.new(),
+        frag: std.bytes.Bytes.new(),
+        frag_opcode: 0u8,
+        config,
+        close_sent: false,
+    }
+}
+
+/// Opens a WebSocket connection on a connection detached by an `Outcome.Upgrade`, preserving
+/// any trailing bytes the reactor already read after the upgrade request.
+pub fn WsConn.open(move detached: http.DetachedConn, config: Config) -> WsConn needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let (fd, buffered): (std.os.Fd, std.bytes.Bytes) = http.DetachedConn.into_fd(move detached)
+    let sock: http.Socket = try {
+        http.Socket.from_fd(move fd)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io,
+    }
+    WsConn {
+        sock: Option.Some(move sock),
+        rx: buffered,
+        frag: std.bytes.Bytes.new(),
+        frag_opcode: 0u8,
+        config,
+        close_sent: false,
+    }
+}
+
+priv fn drop_sock(move s: Option<http.Socket>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move s {
+        .Some(x) => x.close_before(0u64),
+        .None => (),
+    }
+}
+
+/// Writes one unmasked server frame, keeping the socket open on timeout and closing it on
+/// transport/TLS failure.
+priv fn wsr_write(mut c: WsConn, fin: bool, opcode: u8, payload: [u8]) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let out: std.bytes.Bytes = http.ws_encode_frame(fin, opcode, payload, Option.None)
+    let sock = match std.Option.take(mut c.sock) {
+        .Some(s) => s,
+        .None => fail Error.Closed,
+    }
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), c.config.read_timeout_ms)
+    let res: Result<(), Error> = try {
+        sock.write_all(out.view_of(), deadline)?
+        Result<(), Error>.Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut {
+            Result<(), Error>.Err(Error.Timeout)
+        } else {
+            Result<(), Error>.Err(Error.Io)
+        },
+        err => Result<(), Error>.Err(Error.Tls),
+    }
+    if res is .Ok(_) {
+        let _old: Option<http.Socket> = std.mem.replace(mut c.sock, Option.Some(move sock))
+        drop_sock(move _old)
+        return
+    }
+    let _old: Option<http.Socket> = std.mem.replace(mut c.sock, Option.Some(move sock))
+        drop_sock(move _old)
+    let err: Error = match move res {
+        .Err(e) => e,
+        .Ok(_) => return,
+    }
+    if err is Error.Timeout { fail Error.Timeout }
+    let s2 = match std.Option.take(mut c.sock) {
+        .Some(s) => s,
+        .None => fail err,
+    }
+    s2.close_before(0u64)
+    fail err
+}
+
+/// Appends at least one byte onto `c.rx` (or fails `Error.Closed` on EOF) within the read budget.
+priv fn wsr_read(mut c: WsConn, max_bytes: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let sock = match std.Option.take(mut c.sock) {
+        .Some(s) => s,
+        .None => fail Error.Closed,
+    }
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), c.config.read_timeout_ms)
+    let res: Result<u64, Error> = try {
+        let n: u64 = sock.read(mut c.rx, max_bytes, deadline)?
+        Result<u64, Error>.Ok(n)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut {
+            Result<u64, Error>.Err(Error.Timeout)
+        } else {
+            Result<u64, Error>.Err(Error.Io)
+        },
+        err => Result<u64, Error>.Err(Error.Tls),
+    }
+    match move res {
+        .Ok(n) => {
+            let _old: Option<http.Socket> = std.mem.replace(mut c.sock, Option.Some(move sock))
+        drop_sock(move _old)
+            if n == 0u64 && c.rx.len() == 0u64 { fail Error.Closed }
+        },
+        .Err(Error.Timeout) => {
+            let _old: Option<http.Socket> = std.mem.replace(mut c.sock, Option.Some(move sock))
+        drop_sock(move _old)
+            fail Error.Timeout
+        },
+        .Err(e) => {
+            sock.close_before(0u64)
+            fail e
+        },
+    }
+}
+
+/// Returns the next complete text/binary message, answering Ping with Pong along the way.
+///
+/// Returns `Option.None` after a clean Close handshake (the Close frame has been echoed and
+/// the socket closed). Fails `Error.Timeout` when no complete frame arrives within
+/// `config.read_timeout_ms` (the connection stays usable), `Error.TooLarge` when a frame or
+/// reassembled message exceeds its limit, `Error.Protocol` for unmasked client frames,
+/// reserved bits/opcodes, invalid framing, or invalid UTF-8 in a text message, and
+/// `Error.Closed` on transport EOF without a Close frame.
+pub fn WsConn.read_message(mut c: WsConn) -> Option<Message> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        let dec: http.WsDecoded = http.ws_decode_frame(c.rx.view_of(), c.config.max_frame_bytes)
+        let frame: http.WsFrame = match move dec {
+            http.WsDecoded.Incomplete => {
+                wsr_read(mut c, 16384u64)?
+                continue
+            },
+            http.WsDecoded.TooLarge { .. } => fail Error.TooLarge,
+            http.WsDecoded.Malformed => fail Error.Protocol { message: "malformed frame" },
+            http.WsDecoded.Frame { frame, consumed } => {
+                c.rx.consume(consumed)
+                move frame
+            },
+        }
+        if !frame.masked {
+            fail Error.Protocol { message: "unmasked client frame" }
+        }
+        let opcode: u8 = frame.opcode
+        if opcode == http.WS_OPCODE_CLOSE {
+            let payload: [u8] = frame.payload.view_of()
+            if !c.close_sent {
+                let sent: bool = try {
+                    wsr_write(mut c, true, http.WS_OPCODE_CLOSE, payload)?
+                    true
+                } catch {
+                    Error.Closed | Error.Protocol { .. } | Error.TooLarge | Error.Timeout | Error.Io | Error.Tls => false,
+                }
+                let _ = sent
+                c.close_sent = true
+            }
+            wsr_close_socket(mut c)
+            return Option.None
+        }
+        if opcode == http.WS_OPCODE_PING {
+            wsr_write(mut c, true, http.WS_OPCODE_PONG, frame.payload.view_of())?
+            continue
+        }
+        if opcode == http.WS_OPCODE_PONG {
+            continue
+        }
+        if opcode == http.WS_OPCODE_CONTINUATION {
+            if c.frag_opcode == 0u8 {
+                fail Error.Protocol { message: "unexpected continuation frame" }
+            }
+            if c.frag.len() + frame.payload.len() > c.config.max_message_bytes {
+                fail Error.TooLarge
+            }
+            c.frag.push_bytes(frame.payload.view_of())
+            if frame.fin {
+                let op: u8 = c.frag_opcode
+                let full: std.bytes.Bytes = std.mem.replace(mut c.frag, std.bytes.Bytes.new())
+                c.frag_opcode = 0u8
+                return Option.Some(wsr_message(op, move full)?)
+            }
+            continue
+        }
+        if opcode == http.WS_OPCODE_TEXT || opcode == http.WS_OPCODE_BINARY {
+            if c.frag_opcode != 0u8 {
+                fail Error.Protocol { message: "interleaved data frame" }
+            }
+            if frame.payload.len() > c.config.max_message_bytes {
+                fail Error.TooLarge
+            }
+            if frame.fin {
+                let full: std.bytes.Bytes = std.bytes.Bytes.new()
+                full.push_bytes(frame.payload.view_of())
+                return Option.Some(wsr_message(opcode, move full)?)
+            }
+            c.frag_opcode = opcode
+            c.frag.clear()
+            c.frag.push_bytes(frame.payload.view_of())
+            continue
+        }
+        fail Error.Protocol { message: "unsupported opcode" }
+    }
+}
+
+/// Turns a complete payload into a `Message`, validating UTF-8 for text.
+priv fn wsr_message(opcode: u8, move payload: std.bytes.Bytes) -> Message fails { Error } {
+    if opcode == http.WS_OPCODE_TEXT {
+        let text: str = try {
+            payload.into_str()?
+        } catch {
+            std.Malformed { .. } => fail Error.Protocol { message: "invalid UTF-8 in text message" },
+        }
+        return Message.Text(move text)
+    }
+    Message.Binary(payload.into_vec())
+}
+
+/// Sends one complete unmasked text message.
+pub fn WsConn.send_text(mut c: WsConn, text: str) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    wsr_write(mut c, true, http.WS_OPCODE_TEXT, bytes.view_of())?
+}
+
+/// Sends one complete unmasked binary message.
+pub fn WsConn.send_binary(mut c: WsConn, data: [u8]) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    wsr_write(mut c, true, http.WS_OPCODE_BINARY, data)?
+}
+
+/// Sends an unmasked Ping with `payload` (at most 125 bytes).
+pub fn WsConn.ping(mut c: WsConn, payload: [u8]) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if payload.len() > 125u64 {
+        fail Error.Protocol { message: "ping payload too large" }
+    }
+    wsr_write(mut c, true, http.WS_OPCODE_PING, payload)?
+}
+
+/// Closes the socket without sending anything (safe to call after `read_message` returned
+/// `Option.None` or after an error).
+pub fn WsConn.close_quiet(move c: WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let WsConn { sock, rx: _, frag: _, frag_opcode: _, config: _, close_sent: _ } = move c
+    match move sock {
+        .Some(s) => s.close_before(0u64),
+        .None => (),
+    }
+}
+
+priv fn wsr_close_socket(mut c: WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sock_opt: Option<http.Socket> = std.Option.take(mut c.sock)
+    match move sock_opt {
+        .Some(s) => s.close_before(0u64),
+        .None => (),
+    }
+}
+
+/// Sends a Close frame carrying `code` (big-endian) and `reason` (truncated to fit the 125-byte
+/// control-frame payload limit) unless one was already sent, then closes the socket.
+pub fn WsConn.close(mut c: WsConn, code: u16, reason: str) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !c.close_sent {
+        let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + reason.len())
+        payload.push_u16_be(code)
+        let max_reason: u64 = if reason.len() > 123u64 { 123u64 } else { reason.len() }
+        let cut: u64 = max_reason
+        while cut > 0u64 && !reason.is_char_boundary(cut) {
+            cut -= 1u64
+        }
+        if cut > 0u64 {
+            payload.push_str_range(reason, 0u64, cut)
+        }
+        let sent: bool = try {
+            wsr_write(mut c, true, http.WS_OPCODE_CLOSE, payload.view_of())?
+            true
+        } catch {
+            Error.Closed | Error.Protocol { .. } | Error.TooLarge | Error.Timeout | Error.Io | Error.Tls => false,
+        }
+        let _ = sent
+        c.close_sent = true
+    }
+    wsr_close_socket(mut c)
+}
