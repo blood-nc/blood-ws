@@ -1,5 +1,6 @@
 Package {
     name: "wsserver_examples"
+    version: "0.1.0"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "wsserver", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
